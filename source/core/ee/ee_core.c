@@ -11703,6 +11703,12 @@ unsigned ee_core_step_event_n(unsigned quanta,unsigned width,int (*catch_up)(uns
  return ee_core_step_event_bounded_n(quanta,width,catch_up,NULL);
 }
 
+/* Bumped whenever ee_core_interleave_account runs device-carrying work (the interleave
+ * callback or an urgent/event event sync). The interpreted fast-run certification in
+ * ee_core_step_n samples this to detect boundaries where device state may have changed,
+ * without exposing callback internals. */
+static unsigned ee_interleave_activity;
+
 void ee_core_interleave_account(unsigned slots)
 {
  EE_QUIET_ZERO();
@@ -11710,7 +11716,7 @@ void ee_core_interleave_account(unsigned slots)
   ee_event_spent+=slots;ee_event_retired_base=g_state.instructions_executed;
   ee_core_interleave_quantum-=slots;
   if(!ee_core_interleave_quantum) {
-   ee_core_event_sync();ee_event_urgent=0u;
+   ee_core_event_sync();ee_event_urgent=0u;ee_interleave_activity++;
    unsigned left=ee_event_slots-ee_event_spent;
    unsigned next=left?ee_event_next_window(ee_event_width):0u;
    ee_core_interleave_quantum=left<next?left:next;
@@ -11718,7 +11724,7 @@ void ee_core_interleave_account(unsigned slots)
    /* An instruction/helper may arm a new event after window admission.
     * Return to fine interleave at the next original 8-slot boundary. */
    unsigned next=8u-(ee_event_spent&7u);
-   if(!(ee_event_spent&7u)){ee_core_event_sync();ee_event_urgent=0u;}
+   if(!(ee_event_spent&7u)){ee_core_event_sync();ee_event_urgent=0u;ee_interleave_activity++;}
    if(ee_core_interleave_quantum>next)ee_core_interleave_quantum=next;
   }
   return;
@@ -11728,7 +11734,7 @@ void ee_core_interleave_account(unsigned slots)
   * may be postponed until after the next EE body has run. */
  ee_core_interleave_quantum-=slots;
  if(!ee_core_interleave_quantum) {
-  ee_interleave_left--;ee_core_interleave_quantum=8u;
+  ee_interleave_left--;ee_core_interleave_quantum=8u;ee_interleave_activity++;
   if(!ee_interleave_callback()){ee_interleave_stopped=1u;ee_core_interleave_quantum=0u;}
  }
 }
@@ -11984,8 +11990,30 @@ static void ee_speed_session_reset(void)
 int gekko2_wiiu_iw;
 uint64_t ee_iw_stop_op[64],ee_iw_stop_fn[64]; /* why a run ended: primary opcode / SPECIAL function */
 uint64_t ee_iw_stats[4]; /* runs, instructions, declined admissions, runs shorter than 2 */
+/* Fast negative filter for the special-PC chain below: a 4096-bit bitmap keyed by (pc>>2)&4095.
+ * A 0 bit proves the PC is not special (~95% of buckets stay clear); a 1 bit (rare; some are
+ * hash collisions with the two special ranges) falls through to the exact checks. The chain
+ * itself is unchanged. Built lazily once; pure function of the constants below. */
+static uint64_t ee_iw_spc_bm[64];
+static int ee_iw_spc_bm_ready;
+static void ee_iw_spc_bm_mark(uint32_t pc){uint32_t k=(pc>>2)&4095u;ee_iw_spc_bm[k>>6]|=1ull<<(k&63u);}
+static void ee_iw_spc_bm_build(void)
+{
+ ee_iw_spc_bm_mark(0u);ee_iw_spc_bm_mark(0x80000000u);ee_iw_spc_bm_mark(0x80000200u);
+ ee_iw_spc_bm_mark(0xBFC00400u);ee_iw_spc_bm_mark(0x80001d58u);ee_iw_spc_bm_mark(0x8000fb28u);
+ for(uint32_t p=0x0100ec00u;p<0x0100ed00u;p+=4u)ee_iw_spc_bm_mark(p);
+ for(uint32_t p=0x00208000u;p<0x00208200u;p+=4u)ee_iw_spc_bm_mark(p);
+ ee_iw_spc_bm_mark(0x0101bb28u);ee_iw_spc_bm_mark(0x0101bc10u);ee_iw_spc_bm_mark(0x0101bc24u);
+ ee_iw_spc_bm_mark(0x0101d878u);ee_iw_spc_bm_mark(0x0101da50u);ee_iw_spc_bm_mark(0x0101d508u);
+ ee_iw_spc_bm_mark(EE_BOOT_UNBLOCK_SELFLOOP_PC);ee_iw_spc_bm_mark(EE_EELOAD_START_PC);
+ ee_iw_spc_bm_mark(EE_SBUS_WAIT_LOOP_PC);ee_iw_spc_bm_mark(EE_SBUS_WAIT_LOOP_PC2);ee_iw_spc_bm_mark(EE_SBUS_WAIT_LOOP_PC3);
+ ee_iw_spc_bm_ready=1;
+}
 static inline int ee_iw_special_pc(uint32_t pc)
 {
+ if(!ee_iw_spc_bm_ready)ee_iw_spc_bm_build();
+ uint32_t k=(pc>>2)&4095u;
+ if(!((ee_iw_spc_bm[k>>6]>>(k&63u))&1ull))return 0;
  return pc==0u||pc==0x80000000u||pc==0x80000200u||pc==0xBFC00400u||pc==0x80001d58u||pc==0x8000fb28u||
   (uint32_t)(pc-0x0100ec00u)<0x100u||(uint32_t)(pc-0x00208000u)<0x200u||
   pc==0x0101bb28u||pc==0x0101bc10u||pc==0x0101bc24u||pc==0x0101d878u||pc==0x0101da50u||pc==0x0101d508u||
@@ -11996,8 +12024,18 @@ static int ee_iw_pending_intc,ee_iw_pending_dmac;
 static unsigned ee_iw_admit(ee_state_t *st,unsigned want)
 {
  if(st!=&g_state||st->halted||st->idle||st->branch_pending||st->next_pc!=st->pc+4u||(st->pc&3u))return 0;
- if(st->vu0_running||vu1_get_state()->running||vu1_get_state()->xgkick_pending||gif_get_state()->fifo_count||
-    (dma_get_state()->chan[0].chcr&0x100u)||(dma_get_state()->chan[1].chcr&0x100u)||(dma_get_state()->chan[2].chcr&0x100u))return 0;
+ if(st->vu0_running)return 0;
+ {
+  /* One state-pointer fetch per singleton instead of one per field (hot: this runs
+   * per interpreted fast-run). The fields themselves are re-read every admission. */
+  const vu1_state_t *v1=vu1_get_state();
+  if(v1->running||v1->xgkick_pending)return 0;
+ }
+ if(gif_get_state()->fifo_count)return 0;
+ {
+  const dma_state_t *d=dma_get_state();
+  if((d->chan[0].chcr&0x100u)||(d->chan[1].chcr&0x100u)||(d->chan[2].chcr&0x100u))return 0;
+ }
  const int pending_intc=ee_intc_pending_fast(),pending_dmac=dma_dmac_interrupt_pending_fast();
  const uint32_t status=st->cop0[12];
  const int interrupts_enabled=(status&0x10007u)==0x10001u;
@@ -12109,28 +12147,46 @@ static inline int ee_iw_slot_ok(uint32_t iw)
  return (op>=9u&&op<=15u)||op==25u||op==0x20u||op==0x21u||op==0x23u||op==0x24u||op==0x25u||op==0x27u||op==0x37u||
   op==0x28u||op==0x29u||op==0x2bu||op==0x3fu;
 }
-static unsigned ee_iw_run(ee_state_t *st,unsigned budget)
+static unsigned ee_iw_run(ee_state_t *st,unsigned budget,unsigned *cert)
 {
  unsigned want=budget<GEKKO2_IW_MAX?budget:GEKKO2_IW_MAX;
- if(want<2u)return 0;
+ if(want<2u){*cert=0;return 0;}
+ uint32_t avail;const uint8_t *p0=ee_core_block_pointer(st,st->pc,&avail);
+ if(!p0||avail<8u){*cert=0;return 0;}
  {
   /* Cheap pre-check: do not pay for admission when the very first instruction cannot run here. */
-  uint32_t avail;const uint8_t *p0=ee_core_block_pointer(st,st->pc,&avail);
-  if(!p0||avail<8u)return 0;
   const uint32_t w0=ee_iw_le32(p0);
   const unsigned op0=w0>>26;
   const int br0=(op0>=2u&&op0<=7u)||(op0==0u&&((w0&63u)==8u||(w0&63u)==9u))||(op0==1u&&(((w0>>16)&31u)<=1u));
   if(!br0){
-   if(!ee_iw_slot_ok(w0))return 0;
+   if(!ee_iw_slot_ok(w0)){*cert=0;return 0;}
    if(ee_jit_block_memory_width(w0)&&
-      !ee_core_block_memory_resolve_address(st,w0,(uint32_t)st->gpr[(w0>>21)&31u].ud0+(uint32_t)(int32_t)(int16_t)w0))return 0;
+      !ee_core_block_memory_resolve_address(st,w0,(uint32_t)st->gpr[(w0>>21)&31u].ud0+(uint32_t)(int32_t)(int16_t)w0)){*cert=0;return 0;}
   }
  }
- unsigned m=ee_iw_admit(st,want);
- if(!m){ee_iw_stats[2]++;return 0;}
+ unsigned m;
+ if(*cert){
+  /* Re-admission within one ee_core_step_n call: the certified event-free window still
+   * has *cert instructions left. Every admission guard is linear in the retired count
+   * (Count, display phase and timer batch clocks advance one per instruction), so the
+   * remainder is still event-free. The caller drops the certification at every
+   * interleave boundary, where ee_core_interleave_account may run the IOP/event
+   * catch-up and change device state. */
+  if(st!=&g_state||st->halted||st->idle||st->branch_pending||st->next_pc!=st->pc+4u||(st->pc&3u)){*cert=0;return 0;}
+  if(*cert>want)*cert=want;
+  m=*cert;
+ }else{
+  m=ee_iw_admit(st,want);
+  if(!m){ee_iw_stats[2]++;return 0;}
+  *cert=m;
+ }
  uint32_t pc=st->pc,last_pc=pc;
  unsigned last_in_slot=0;
- const uint8_t *page=NULL;uint32_t page_lo=0,page_hi=0;
+ /* Seed the fetch page from the pre-check's lookup: identical room computation to the
+  * loop's page-miss path, saving a second ee_core_block_pointer per run. */
+ const uint8_t *page=p0;uint32_t page_lo=st->pc;
+ uint32_t room0=4096u-(st->pc&4095u);if(room0>avail)room0=avail&~3u;
+ uint32_t page_hi=room0>=4u?page_lo+room0:page_lo;
  unsigned j=0;
  while(j<m){
   if(ee_iw_special_pc(pc))break;
@@ -12188,6 +12244,7 @@ static unsigned ee_iw_run(ee_state_t *st,unsigned budget)
  st->exc_this_pc=last_pc;st->exc_in_delay_slot=(uint8_t)last_in_slot;st->exc_raised_this_step=0;st->mem_tlb_miss=0;
  st->pc=pc;st->next_pc=pc+4u;
  ee_iw_stats[0]++;ee_iw_stats[1]+=j;
+ *cert=m-j;
  return j;
 }
 #endif
@@ -12195,6 +12252,12 @@ static unsigned ee_iw_run(ee_state_t *st,unsigned budget)
 unsigned ee_core_step_n(unsigned n)
 {
     unsigned retired = 0, used = 0;
+#ifdef GEKKO2_WIIU
+    /* Certified event-free window left over from the previous interpreted fast run in
+     * this call. See ee_iw_run: valid only until an interleave boundary (which may run
+     * the IOP/event catch-up and change device state) or a scalar step. */
+    unsigned iw_cert = 0;
+#endif
     while (used < n && !g_state.halted && !ee_interleave_stopped) {
         if (g_state.idle) {
             ee_hle_thread_reschedule_kick(&g_state);
@@ -12268,8 +12331,21 @@ unsigned ee_core_step_n(unsigned n)
           if(sk){retired+=sk;used+=sk;ee_core_interleave_account(sk);continue;} }
 #endif
 #ifdef GEKKO2_WIIU
-        if(gekko2_wiiu_iw){unsigned w=ee_iw_run(&g_state,n-used);
-          if(w){retired+=w;used+=w;ee_core_interleave_account(w);continue;}}
+        if(gekko2_wiiu_iw){
+          unsigned w=ee_iw_run(&g_state,n-used,&iw_cert);
+          if(w){
+            const unsigned act=ee_interleave_activity;
+            retired+=w;used+=w;ee_core_interleave_account(w);
+            /* Keep the certification only while no interleave boundary ran device-carrying
+             * work (IOP/event catch-up may have changed device state): */
+            if(ee_interleave_activity!=act)iw_cert=0;
+            /* An urgent clamp may have shrunk the quantum below the certified window;
+             * keep the certification inside the current quantum. */
+            if(iw_cert>ee_core_interleave_quantum)iw_cert=ee_core_interleave_quantum;
+            continue;
+          }
+          iw_cert=0;
+        }
 #endif
 #ifdef GEKKO2_SPEED_STUB
         uint32_t scalar_entry_pc = g_state.pc;
