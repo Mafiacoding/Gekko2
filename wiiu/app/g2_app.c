@@ -15,6 +15,9 @@
 #include "core/recompiler/ee_jit.h"
 #include "core/recompiler/ppc_code_cache.h"
 #endif
+#ifdef GEKKO2_EE_AOT
+#include "core/recompiler/ee_aot.h"
+#endif
 #include "core/hw/gs_mem.h"
 #include "core/hw/gs_wii_output.h"
 #include "core/hw/iop_cdvd.h"
@@ -185,13 +188,23 @@ int g2_run(const g2_config *config, const g2_platform *platform, g2_result *resu
     }
 #endif
 #ifndef GEKKO2_WIIU_JIT
+#ifdef GEKKO2_EE_AOT
+    /* AOT functions are target code compiled into this RPX, not runtime-generated JIT code. The shared EE
+     * dispatcher still admits them through EE_JIT|EE_BLOCKS. Keep those two bits on, disable every actual JIT,
+     * and let the final fast-run guard below leave the AOT path reachable. Unsupported PCs fall back to scalar. */
+    gekko2_optimization_mask |= GEKKO2_OPT_BIT(GEKKO2_OPT_EE_JIT) | GEKKO2_OPT_BIT(GEKKO2_OPT_EE_BLOCKS);
+    gekko2_optimization_mask &= ~(GEKKO2_OPT_BIT(GEKKO2_OPT_LONG_EE_BLOCKS) |
+                                  GEKKO2_OPT_BIT(GEKKO2_OPT_VU_JIT) | GEKKO2_OPT_BIT(GEKKO2_OPT_IOP_JIT));
+    say(platform, "EE AOT on: %u ELF-bound blocks; interpreter fallback active", ee_aot_block_count());
+#else
     /* The interpreter app cannot run generated code. The default mask (fresh SD card without optimization.cfg) has
      * the EE JIT bit set, which switched the interpreted fast runs off in this app (Cemu: iw=0%). */
     gekko2_optimization_mask &= ~(GEKKO2_OPT_BIT(GEKKO2_OPT_EE_JIT) | GEKKO2_OPT_BIT(GEKKO2_OPT_EE_BLOCKS) |
                                   GEKKO2_OPT_BIT(GEKKO2_OPT_VU_JIT) | GEKKO2_OPT_BIT(GEKKO2_OPT_IOP_JIT));
 #endif
-    /* Interpreted fast runs execute before the EE dynarec's block path in ee_core_step_n(): with the dynarec on
-     * they must be off, otherwise most instructions never reach the JIT (tester logs: 0 native blocks, iw=83%).
+#endif
+    /* Interpreted fast runs execute before the EE dynarec/AOT block path in ee_core_step_n(): with either native
+     * path on they must be off, otherwise most instructions never reach it (tester logs: 0 native blocks, iw=83%).
      * The JIT app enables the dynarec through the menu mask (use_jit = 0), so decide on the final mask. */
     gekko2_wiiu_iw = config->fast_run && !gekko2_opt_enabled(GEKKO2_OPT_EE_JIT);
     if (system_init(&bios, &bios) != 0) {
@@ -214,8 +227,10 @@ int g2_run(const g2_config *config, const g2_platform *platform, g2_result *resu
     FILE *session = config->session_log ? fopen(config->session_log, "a") : NULL;
     if (session) {
         fprintf(session, "# gekko2 %s build=%s compiled=%s %s\n", G2_WIIU_VERSION,
-#ifdef GEKKO2_WIIU_JIT
+#if defined(GEKKO2_WIIU_JIT)
                 "jit",
+#elif defined(GEKKO2_EE_AOT)
+                "ps2recomp-aot",
 #else
                 "interpreter",
 #endif
@@ -468,6 +483,12 @@ int g2_run(const g2_config *config, const g2_platform *platform, g2_result *resu
                 say(platform, "  SIF ms=%08x sm=%08x msflag=%08x smflag=%08x ctrl=%08x", sf->mscom, sf->smcom,
                     sf->msflag, sf->smflag, sf->ctrl);
             }
+#ifdef GEKKO2_EE_AOT
+            if (session)
+                fprintf(session, "# aot t=%llus blocks=%u retired=%llu ee_instr=%llu\n",
+                        (unsigned long long)((now - start) / 1000u), ee_aot_block_count(),
+                        (unsigned long long)ee_aot_retired_count(), (unsigned long long)e->instructions_executed);
+#endif
 #ifdef GEKKO2_WIIU_JIT
             if (session) {
                 /* Share of EE instructions retired by native code vs. all, VU dynarec blocks, code switches. */
