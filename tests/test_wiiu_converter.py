@@ -302,7 +302,7 @@ class ToolchainAndPackageTests(unittest.TestCase):
     def test_full_orchestration_with_fake_tool_boundaries(self):
         analyzer_body = """#!/usr/bin/env python3
 import pathlib, sys
-pathlib.Path(sys.argv[2]).write_text('[general]\ninput = "placeholder"\noutput = "out"\nsingle_file_output = true\npatch_syscalls = false\npatch_cop0 = false\npatch_cache = false\n')
+pathlib.Path(sys.argv[2]).write_text('[general]\\ninput = "placeholder"\\noutput = "out"\\nsingle_file_output = true\\npatch_syscalls = false\\npatch_cop0 = false\\npatch_cache = false\\n')
 """
         fixture = str(ROOT / "tests/fixtures/ps2recomp_a11/ps2_recompiled_functions.cpp")
         recompiler_body = f"""#!/usr/bin/env python3
@@ -311,11 +311,11 @@ with open(sys.argv[1], 'rb') as f: config = tomllib.load(f)
 out = pathlib.Path(config['general']['output'])
 out.mkdir(parents=True, exist_ok=True)
 shutil.copy2({fixture!r}, out / 'ps2_recompiled_functions.cpp')
-header = '#pragma once\n#include <cstdint>\nstruct R5900Context;\nclass PS2Runtime;\n'
-header += 'void a11_int_leaf_0x100000(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime);\n'
-header += 'void a11_zero_dest_0x100018(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime);\n'
+header = '#pragma once\\n#include <cstdint>\\nstruct R5900Context;\\nclass PS2Runtime;\\n'
+header += 'void a11_int_leaf_0x100000(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime);\\n'
+header += 'void a11_zero_dest_0x100018(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime);\\n'
 (out / 'ps2_recompiled_functions.h').write_text(header)
-(out / 'ps2_recompiled_stubs.h').write_text('#pragma once\n')
+(out / 'ps2_recompiled_stubs.h').write_text('#pragma once\\n')
 """
         rpx = repr(fake_rpx())
         bash_body = f"""#!/usr/bin/env python3
