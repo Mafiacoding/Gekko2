@@ -499,7 +499,7 @@ class ConverterPipeline:
         except Exception as error:
             self.report.update(
                 status="failed",
-                error={"code": type(error).__name__, "message": str(error)},
+                error={"code": type(error).__name__.upper(), "message": str(error)},
                 finished_utc=datetime.now(timezone.utc).isoformat(),
             )
             self._write_report()
